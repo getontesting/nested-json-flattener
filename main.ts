@@ -145,8 +145,20 @@ function parseTable(s: string): Table {
   const rowEnd: number[] = [];
   const names: string[] = [];
   const nameId = new Map<string, number>();
-  const keyCache = new Map<string, string>();
-  const valCache = new Map<string, string>();
+  // The next backslash at or after a position, cached forward: spans are read
+  // in order, so each backslash in the document is located once, not once per
+  // string that asks (indexOf from a fresh start would rescan the tail).
+  let bsAt = -1;
+  let bsFrom = 0;
+  const nextBs = (a: number): number => {
+    if (bsFrom > a) { bsAt = -1; bsFrom = a; }
+    if (bsAt < a) {
+      bsAt = s.indexOf('\\', a);
+      bsFrom = a;
+    }
+    return bsAt;
+  };
+  const hasEsc = (a: number, b: number): boolean => nextBs(a) < b;
 
   let i = skipWs(s, 0, n);
   if (i < n && s.charCodeAt(i) === 91) i = skipWs(s, i + 1, n);
@@ -175,19 +187,54 @@ function parseTable(s: string): Table {
         if (c === 34) break;
         if (c === 92) { esc = true; j += 2; } else j++;
       }
-      let key: string;
-      if (esc) {
-        const raw = s.slice(ks, j);
-        const hit = keyCache.get(raw);
-        if (hit === undefined) {
-          key = decodeBody(s, ks, j);
-          keyCache.set(raw, key);
-        } else key = hit;
-      } else {
-        key = s.slice(ks, j);
-      }
+      const key = esc ? decodeBody(s, ks, j) : s.slice(ks, j);
       i = skipWs(s, j + 1, n);
       i = skipWs(s, i + 1, n); // past ':'
+      // A string cell is read here, whole, before the branch below touches it.
+      // Its raw span is kept unless it holds a backslash; a span whose
+      // backslashes only escape quotes or backslashes is rebuilt from those
+      // sites alone, and anything else is decoded in full. Not cached: values
+      // repeat far less than keys do, and hashing a long decoded string for a
+      // Map costs more than decoding.
+      let cell = '';
+      let cellReady = false;
+      if (s.charCodeAt(i) === 34) {
+        let k = s.indexOf('"', i + 1);
+        for (;;) {
+          let q = 0;
+          let q0 = k - 1;
+          while (q0 >= i + 1 && s.charCodeAt(q0) === 92) { q++; q0--; }
+          if (q % 2 === 0) break;
+          k = s.indexOf('"', k + 1);
+        }
+        const a = i + 1;
+        if (nextBs(a) >= k) {
+          cell = s.slice(a, k);
+        } else {
+          // When every backslash only escapes a quote or another backslash,
+          // the span is rebuilt from those sites alone (copy the run between
+          // them, then the escaped character), which skips scanning the rest;
+          // anything else (a \u, \n, \t, \r, \b, \f) needs the full decoder.
+          let z = nextBs(a);
+          let simple = true;
+          let seg = a;
+          let out = '';
+          while (z >= 0 && z < k) {
+            const e = s.charCodeAt(z + 1);
+            if (e !== 34 && e !== 92) { simple = false; break; }
+            out += s.slice(seg, z) + s[z + 1];
+            seg = z + 2;
+            z = nextBs(seg);
+          }
+          if (simple) {
+            cell = seg < k ? out + s.slice(seg, k) : out;
+          } else {
+            cell = decodeBody(s, a, k);
+          }
+        }
+        i = k + 1;
+        cellReady = true;
+      }
       let id = -1;
       if (path === '') {
         const hit = nameId.get(key);
@@ -211,26 +258,9 @@ function parseTable(s: string): Table {
           nameId.set(name, id);
         }
       }
-      let cell: string;
-      if (c === 34) {
-        let k = i + 1;
-        let esc2 = false;
-        for (;;) {
-          const d = s.charCodeAt(k);
-          if (d === 34) break;
-          if (d === 92) { esc2 = true; k += 2; } else k++;
-        }
-        if (esc2) {
-          const raw = s.slice(i + 1, k);
-          const hit = valCache.get(raw);
-          if (hit === undefined) {
-            cell = csv(decodeBody(s, i + 1, k));
-            valCache.set(raw, cell);
-          } else cell = hit;
-        } else {
-          cell = csv(s.slice(i + 1, k));
-        }
-        i = k + 1;
+      let cellStr: string;
+      if (cellReady) {
+        cellStr = csv(cell);
       } else if (c === 91) {
         let d2 = 1;
         let k = i + 1;
@@ -250,7 +280,7 @@ function parseTable(s: string): Table {
           else if (d === 93 && --d2 === 0) { k++; break; }
           k++;
         }
-        cell = csv(arrayCell(s, i, k));
+        cellStr = csv(arrayCell(s, i, k));
         i = k;
       } else if (c === 110) {
         // null: names its column, writes an empty cell
@@ -259,7 +289,7 @@ function parseTable(s: string): Table {
           if (d === 44 || d === 125 || d === 93 || d === 32 || d === 10 || d === 13 || d === 9) break;
           i++;
         }
-        cell = '';
+        cellStr = '';
       } else {
         let k = i;
         while (k < n) {
@@ -268,11 +298,11 @@ function parseTable(s: string): Table {
           k++;
         }
         const tok = s.slice(i, k);
-        cell = tok === 'true' || tok === 'false' ? tok : numCell(tok);
+        cellStr = tok === 'true' || tok === 'false' ? tok : numCell(tok);
         i = k;
       }
       ids.push(id);
-      cells.push(cell);
+      cells.push(cellStr);
       i = skipWs(s, i, n);
       if (i < n && s.charCodeAt(i) === 44) i = skipWs(s, i + 1, n);
     }
@@ -291,9 +321,14 @@ function render(t: Table): string {
   for (let k = 0; k < width; k++) remap[nameId.get(sorted[k]) as number] = k;
   for (let k = 0; k < ids.length; k++) ids[k] = remap[ids[k]];
 
-  const commas: string[] = new Array(width + 1);
-  commas[0] = '';
-  for (let k = 1; k <= width; k++) commas[k] = commas[k - 1] + ',';
+  // One comma string, grown as far as any gap needs (a short run is its prefix).
+  let commasMax = 1;
+  for (let r = 0; r < rowEnd.length; r++) {
+    const gap = rowEnd[r] - (r ? rowEnd[r - 1] : 0);
+    if (gap > commasMax) commasMax = gap;
+  }
+  if (width > commasMax) commasMax = width;
+  const commas = ','.repeat(commasMax);
 
   const parts: string[] = [];
   for (let k = 0; k < width; k++) {
@@ -304,7 +339,7 @@ function render(t: Table): string {
 
   const slot: (string | undefined)[] = new Array(width);
   const touched: number[] = [];
-  const emptyRow = width > 0 ? commas[width - 1] + '\n' : '\n';
+  const emptyRow = width > 0 ? commas.slice(0, width - 1) + '\n' : '\n';
   let start = 0;
   for (let r = 0; r < rowEnd.length; r++) {
     const end = rowEnd[r];
@@ -321,16 +356,16 @@ function render(t: Table): string {
       parts.push(emptyRow);
     } else {
       if (!sorted) touched.sort((a, b) => a - b);
-      let line = commas[touched[0]];
+      let line = commas.slice(0, touched[0]);
       let prev = touched[0];
       for (let q = 0; q < touched.length; q++) {
         const id = touched[q];
-        if (q !== 0) line += commas[id - prev];
+        if (q !== 0) line += commas.slice(0, id - prev);
         line += slot[id];
         slot[id] = undefined;
         prev = id;
       }
-      parts.push(line + commas[width - 1 - prev] + '\n');
+      parts.push(line + commas.slice(0, width - 1 - prev) + '\n');
       touched.length = 0;
     }
     start = end;
