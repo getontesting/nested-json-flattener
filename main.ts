@@ -124,6 +124,29 @@ function arrayCell(s: string, a: number, b: number): string {
   return out + ']';
 }
 
+// The length of the number's canonical spelling, when the token is already
+// canonical (digits, an optional - and ., no e, no leading + or 0), so the
+// common number needs no conversion at all; -1 when it must be converted.
+function canonLen(tok: string): number {
+  const n = tok.length;
+  const c0 = tok.charCodeAt(0);
+  let k = 0;
+  if (c0 === 45) {
+    k = 1;
+    if (tok.charCodeAt(1) === 48) return -1;
+  } else if (c0 === 48) {
+    if (n > 1) return -1;
+  }
+  let dot = false;
+  for (; k < n; k++) {
+    const c = tok.charCodeAt(k);
+    if (c >= 48 && c <= 57) continue;
+    if (c === 46 && !dot) { dot = true; continue; }
+    return -1;
+  }
+  return dot && tok.charCodeAt(n - 1) === 46 ? -1 : n;
+}
+
 // A number cell as JSON.stringify writes finite numbers (String); 1e2 -> 100.
 function numCell(tok: string): string {
   const t = String(+tok);
@@ -298,7 +321,10 @@ function parseTable(s: string): Table {
           k++;
         }
         const tok = s.slice(i, k);
-        cellStr = tok === 'true' || tok === 'false' ? tok : numCell(tok);
+        const c0 = tok.charCodeAt(0);
+        // true, false and canonical numbers pass through as written; only a
+        // number that would spell differently goes through the conversion
+        cellStr = (c0 >= 48 && c0 <= 57) || c0 === 45 ? (canonLen(tok) >= 0 ? tok : numCell(tok)) : tok;
         i = k;
       }
       ids.push(id);
@@ -316,12 +342,10 @@ function parseTable(s: string): Table {
 function render(t: Table): string {
   const { ids, cells, rowEnd, names, nameId } = t;
   const width = names.length;
-  const sorted = names.slice().sort();
+  const sortedNames = names.slice().sort();
   const remap = new Int32Array(width);
-  for (let k = 0; k < width; k++) remap[nameId.get(sorted[k]) as number] = k;
+  for (let k = 0; k < width; k++) remap[nameId.get(sortedNames[k]) as number] = k;
   for (let k = 0; k < ids.length; k++) ids[k] = remap[ids[k]];
-
-  // One comma string, grown as far as any gap needs (a short run is its prefix).
   let commasMax = 1;
   for (let r = 0; r < rowEnd.length; r++) {
     const gap = rowEnd[r] - (r ? rowEnd[r - 1] : 0);
@@ -329,14 +353,12 @@ function render(t: Table): string {
   }
   if (width > commasMax) commasMax = width;
   const commas = ','.repeat(commasMax);
-
-  const parts: string[] = [];
+  let out = '';
   for (let k = 0; k < width; k++) {
-    if (k !== 0) parts.push(',');
-    parts.push(csv(sorted[k]));
+    if (k !== 0) out += ',';
+    out += csv(sortedNames[k]);
   }
-  parts.push('\n');
-
+  out += '\n';
   const slot: (string | undefined)[] = new Array(width);
   const touched: number[] = [];
   const emptyRow = width > 0 ? commas.slice(0, width - 1) + '\n' : '\n';
@@ -353,7 +375,7 @@ function render(t: Table): string {
       slot[id] = cells[k];
     }
     if (touched.length === 0) {
-      parts.push(emptyRow);
+      out += emptyRow;
     } else {
       if (!sorted) touched.sort((a, b) => a - b);
       let line = commas.slice(0, touched[0]);
@@ -365,12 +387,12 @@ function render(t: Table): string {
         slot[id] = undefined;
         prev = id;
       }
-      parts.push(line + commas.slice(0, width - 1 - prev) + '\n');
+      out += line + commas.slice(0, width - 1 - prev) + '\n';
       touched.length = 0;
     }
     start = end;
   }
-  return parts.join('');
+  return out;
 }
 
 function processFile(s: string): string {
