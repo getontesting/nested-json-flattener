@@ -3,293 +3,348 @@ import { join } from 'node:path';
 
 // Nested JSON -> dotted CSV, tuned for speed.
 //
-// The input is valid JSON with a bounded shape (an array of objects, at most
-// 4 MiB, 32 levels), so the parser leans on that: one pass over the text, no
-// validation beyond what the shape needs, and cells kept as spans of the
-// source text instead of decoded and re-encoded copies. A string's text
-// between its quotes is kept verbatim when it holds no backslash, because
-// JSON escapes are a subset of CSV quoting: a raw span only needs its own
-// quotes doubled. An escaped string is decoded once and cached; numbers,
-// true, false and null reuse their spans too, and an array is compacted to
-// its JSON.stringify text on first use.
-//
-// Column names are the sorted union over all rows, so they are collected
-// while parsing (each interned once), sorted with the default UTF-16 order,
-// and every row's fields are then placed into their column slots.
+// The input is valid JSON of a bounded shape (an array of objects, at most
+// 4 MiB, 32 levels deep), so the text is parsed in one pass without building
+// an object tree. Cells are kept as spans of the source text:
+//   - a string with no backslash is its raw text (JSON escapes are a subset
+//     of CSV quoting, so a raw span only ever needs its own quotes doubled);
+//   - an escaped string is decoded once and the result cached;
+//   - an array is compacted to its JSON.stringify text;
+//   - numbers keep their span when it is already canonical, else the
+//     canonical spelling is produced.
+// Column names are interned once while parsing, sorted once at the end, and
+// each row is emitted sparsely: only the columns it has are joined, with
+// precomputed comma runs filling the gaps.
 
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
-function isWs(c: number): boolean {
-  return c === 32 || c === 10 || c === 13 || c === 9;
-}
-
 function skipWs(s: string, i: number, n: number): number {
   while (i < n) {
     const c = s.charCodeAt(i);
-    if (c !== 32 && c !== 10 && c !== 13 && c !== 9) return i;
-    i++;
+    if (c === 32 || c === 10 || c === 13 || c === 9) i++;
+    else return i;
   }
   return i;
 }
 
-// i is just past an opening quote: returns the index just past the closing one.
-function skipString(s: string, i: number, n: number): number {
-  for (;;) {
-    while (i < n) {
-      const c = s.charCodeAt(i);
-      if (c === 34 || c === 92) break;
-      i++;
-    }
-    if (i >= n) return n;
-    if (s.charCodeAt(i) === 92) {
-      i += 2;
-      continue;
-    }
-    return i + 1;
+function hex4(s: string, i: number): number {
+  let v = 0;
+  for (let k = 0; k < 4; k++) {
+    const c = s.charCodeAt(i + k);
+    v = (v << 4) | (c <= 57 ? c - 48 : (c | 32) - 87);
   }
+  return v;
 }
 
-// Decodes one JSON string starting at its opening quote.
-function decodeString(s: string, i: number): string {
-  const n = s.length;
+// Decodes a JSON string body (the text between the quotes) in [a, b).
+function decodeBody(s: string, a: number, b: number): string {
   let out = '';
-  let j = i + 1;
-  while (j < n) {
-    const c = s.charCodeAt(j);
-    if (c === 34) return out;
-    if (c !== 92) {
-      let k = j;
-      while (k < n) {
-        const d = s.charCodeAt(k);
-        if (d === 34 || d === 92) break;
-        k++;
-      }
-      out += s.slice(j, k);
-      j = k;
-      continue;
-    }
-    const e = s.charCodeAt(j + 1);
-    switch (e) {
-      case 110: out += '\n'; j += 2; break;
-      case 116: out += '\t'; j += 2; break;
-      case 114: out += '\r'; j += 2; break;
-      case 98: out += '\b'; j += 2; break;
-      case 102: out += '\f'; j += 2; break;
-      case 117: {
-        const cp = parseInt(s.slice(j + 2, j + 6), 16);
-        if (cp >= 0xd800 && cp <= 0xdbff && s.charCodeAt(j + 6) === 92 && s.charCodeAt(j + 7) === 117) {
-          out += String.fromCharCode(cp, parseInt(s.slice(j + 8, j + 12), 16));
-          j += 12;
-        } else {
-          out += String.fromCharCode(cp);
-          j += 6;
+  let seg = a;
+  let i = a;
+  while (i < b) {
+    if (s.charCodeAt(i) === 92) {
+      if (i > seg) out += s.slice(seg, i);
+      const e = s.charCodeAt(i + 1);
+      if (e === 117) {
+        out += String.fromCharCode(hex4(s, i + 2));
+        i += 6;
+      } else {
+        switch (e) {
+          case 110: out += '\n'; break;
+          case 116: out += '\t'; break;
+          case 114: out += '\r'; break;
+          case 98: out += '\b'; break;
+          case 102: out += '\f'; break;
+          default: out += s[i + 1];
         }
-        break;
+        i += 2;
       }
-      default: out += s[j + 1]; j += 2;
+      seg = i;
+    } else {
+      i++;
     }
   }
+  if (seg < b) out += s.slice(seg, b);
   return out;
 }
 
-// i is just past a value's first character: returns the index just past it.
-function skipScalar(s: string, i: number, n: number): number {
-  while (i < n) {
-    const c = s.charCodeAt(i);
-    if (c === 44 || c === 125 || c === 93 || isWs(c)) return i;
-    i++;
+// The CSV field: quoted exactly when it holds a comma, quote, LF or CR.
+function csv(t: string): string {
+  const q = t.indexOf('"');
+  if (q < 0) {
+    if (t.indexOf(',') < 0 && t.indexOf('\n') < 0 && t.indexOf('\r') < 0) return t;
+    return '"' + t + '"';
   }
-  return n;
-}
-
-// i is just past '[': returns the index just past its matching ']'.
-function skipArray(s: string, i: number, n: number): number {
-  let depth = 1;
-  while (i < n) {
-    const c = s.charCodeAt(i);
-    if (c === 34) {
-      i = skipString(s, i + 1, n);
-      continue;
+  let out = '"';
+  let seg = 0;
+  let i = q;
+  const len = t.length;
+  while (i < len) {
+    if (t.charCodeAt(i) === 34) {
+      out += t.slice(seg, i) + '""';
+      seg = i + 1;
     }
-    if (c === 91) depth++;
-    else if (c === 93 && --depth === 0) return i + 1;
     i++;
   }
-  return n;
+  return out + t.slice(seg) + '"';
 }
 
-// Kinds: 0 string, 1 span kept as written (number, true, false), 2 array
-// (needs its whitespace stripped), 3 literal (null: the empty cell).
-interface Val {
-  k: number;
-  s: string;
-  a1: number;
-  a2: number;
-  d: string | null;
-}
-
-interface Field {
-  name: string;
-  val: Val;
-}
-
-// Strips JSON whitespace outside strings, giving the array's JSON.stringify text.
-function compact(s: string, a1: number, a2: number): string {
-  let out = '';
-  let i = a1;
-  while (i < a2) {
+// The cell text of an array span [a, b): its JSON.stringify text, i.e. the
+// source with whitespace outside strings removed (strings are left as written,
+// which is exactly how JSON.stringify writes them).
+function arrayCell(s: string, a: number, b: number): string {
+  if (b - a === 2) return '[]';
+  let out = '[';
+  let i = a + 1;
+  const stop = b - 1;
+  let seg = i;
+  while (i < stop) {
     const c = s.charCodeAt(i);
     if (c === 34) {
-      const end = skipString(s, i + 1, a2);
-      out += s.slice(i, end);
-      i = end;
+      let j = i + 1;
+      for (;;) {
+        const d = s.charCodeAt(j);
+        if (d === 34) break;
+        if (d === 92) j += 2;
+        else j++;
+      }
+      i = j + 1;
       continue;
     }
     if (c === 32 || c === 10 || c === 13 || c === 9) {
+      if (i > seg) out += s.slice(seg, i);
       i++;
+      seg = i;
       continue;
     }
-    out += s[i];
     i++;
   }
-  return out;
+  if (i > seg) out += s.slice(seg, i);
+  return out + ']';
 }
 
-function text(v: Val): string {
-  if (v.d !== null) return v.d;
-  const raw = v.s.slice(v.a1, v.a2);
-  let out: string;
-  if (v.k === 0) out = raw.indexOf('\\') < 0 ? raw : decodeString(v.s, v.a1 - 1);
-  else if (v.k === 2) out = compact(v.s, v.a1, v.a2);
-  else out = raw;
-  v.d = out;
-  return out;
+// A number cell as JSON.stringify writes finite numbers (String); 1e2 -> 100.
+function numCell(tok: string): string {
+  const t = String(+tok);
+  return t === tok ? tok : t;
 }
 
-// A field is quoted exactly when it holds a comma, a quote, LF or CR.
-function needsQuote(t: string): boolean {
-  for (let i = 0; i < t.length; i++) {
-    const c = t.charCodeAt(i);
-    if (c === 44 || c === 34 || c === 10 || c === 13) return true;
-  }
-  return false;
+interface Table {
+  ids: number[];
+  cells: string[];
+  rowEnd: number[];
+  names: string[];
+  nameId: Map<string, number>;
 }
 
-function csvField(t: string): string {
-  return needsQuote(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
-}
-
-function processFile(s: string): string {
+function parseTable(s: string): Table {
   const n = s.length;
-  const rows: Field[][] = [];
-  const byName = new Map<string, number>();
+  const ids: number[] = [];
+  const cells: string[] = [];
+  const rowEnd: number[] = [];
+  const names: string[] = [];
+  const nameId = new Map<string, number>();
+  const keyCache = new Map<string, string>();
+  const valCache = new Map<string, string>();
 
   let i = skipWs(s, 0, n);
   if (i < n && s.charCodeAt(i) === 91) i = skipWs(s, i + 1, n);
   while (i < n && s.charCodeAt(i) !== 93) {
     // i is at the row's '{'
-    const fields: Field[] = [];
+    // path is the dotted name built so far for the enclosing object
     const stack: string[] = [];
-    let prefix = '';
+    let path = '';
     let depth = 1;
     i = skipWs(s, i + 1, n);
     while (i < n) {
       if (s.charCodeAt(i) === 125) {
         i++;
         if (--depth === 0) break;
-        prefix = stack.pop() as string;
+        path = stack.pop() as string;
         i = skipWs(s, i, n);
         if (i < n && s.charCodeAt(i) === 44) i = skipWs(s, i + 1, n);
         continue;
       }
-      const ke = skipString(s, i + 1, n);
-      const name = prefix + decodeString(s, i);
-      i = skipWs(s, ke, n);
+      // key
+      const ks = i + 1;
+      let j = ks;
+      let esc = false;
+      for (;;) {
+        const c = s.charCodeAt(j);
+        if (c === 34) break;
+        if (c === 92) { esc = true; j += 2; } else j++;
+      }
+      let key: string;
+      if (esc) {
+        const raw = s.slice(ks, j);
+        const hit = keyCache.get(raw);
+        if (hit === undefined) {
+          key = decodeBody(s, ks, j);
+          keyCache.set(raw, key);
+        } else key = hit;
+      } else {
+        key = s.slice(ks, j);
+      }
+      i = skipWs(s, j + 1, n);
       i = skipWs(s, i + 1, n); // past ':'
+      let id = -1;
+      if (path === '') {
+        const hit = nameId.get(key);
+        if (hit !== undefined) id = hit;
+      }
+      const name = path === '' ? key : path + '.' + key;
       const c = s.charCodeAt(i);
       if (c === 123) {
-        stack.push(prefix);
-        prefix = name + '.';
+        // a nested object is flattened away: it names no column itself
+        stack.push(path);
+        path = name;
         depth++;
         i = skipWs(s, i + 1, n);
         continue;
       }
-      let val: Val;
-      if (c === 91) {
-        const end = skipArray(s, i + 1, n);
-        val = { k: 2, s, a1: i, a2: end, d: null };
-        i = end;
-      } else if (c === 34) {
-        const end = skipString(s, i + 1, n);
-        val = { k: 0, s, a1: i + 1, a2: end - 1, d: null };
-        i = end;
-      } else {
-        const end = skipScalar(s, i, n);
-        // null names its column but writes an empty cell
-        val = c === 110 ? { k: 3, s, a1: i, a2: end, d: '' } : { k: 1, s, a1: i, a2: end, d: null };
-        i = end;
+      if (id < 0) {
+        id = nameId.get(name) ?? -1;
+        if (id < 0) {
+          id = names.length;
+          names.push(name);
+          nameId.set(name, id);
+        }
       }
-      fields.push({ name, val });
-      if (!byName.has(name)) byName.set(name, byName.size);
+      let cell: string;
+      if (c === 34) {
+        let k = i + 1;
+        let esc2 = false;
+        for (;;) {
+          const d = s.charCodeAt(k);
+          if (d === 34) break;
+          if (d === 92) { esc2 = true; k += 2; } else k++;
+        }
+        if (esc2) {
+          const raw = s.slice(i + 1, k);
+          const hit = valCache.get(raw);
+          if (hit === undefined) {
+            cell = csv(decodeBody(s, i + 1, k));
+            valCache.set(raw, cell);
+          } else cell = hit;
+        } else {
+          cell = csv(s.slice(i + 1, k));
+        }
+        i = k + 1;
+      } else if (c === 91) {
+        let d2 = 1;
+        let k = i + 1;
+        while (k < n) {
+          const d = s.charCodeAt(k);
+          if (d === 34) {
+            k++;
+            for (;;) {
+              const e = s.charCodeAt(k);
+              if (e === 34) break;
+              if (e === 92) k += 2; else k++;
+            }
+            k++;
+            continue;
+          }
+          if (d === 91) d2++;
+          else if (d === 93 && --d2 === 0) { k++; break; }
+          k++;
+        }
+        cell = csv(arrayCell(s, i, k));
+        i = k;
+      } else if (c === 110) {
+        // null: names its column, writes an empty cell
+        while (i < n) {
+          const d = s.charCodeAt(i);
+          if (d === 44 || d === 125 || d === 93 || d === 32 || d === 10 || d === 13 || d === 9) break;
+          i++;
+        }
+        cell = '';
+      } else {
+        let k = i;
+        while (k < n) {
+          const d = s.charCodeAt(k);
+          if (d === 44 || d === 125 || d === 93 || d === 32 || d === 10 || d === 13 || d === 9) break;
+          k++;
+        }
+        const tok = s.slice(i, k);
+        cell = tok === 'true' || tok === 'false' ? tok : numCell(tok);
+        i = k;
+      }
+      ids.push(id);
+      cells.push(cell);
       i = skipWs(s, i, n);
       if (i < n && s.charCodeAt(i) === 44) i = skipWs(s, i + 1, n);
     }
-    rows.push(fields);
+    rowEnd.push(ids.length);
     i = skipWs(s, i, n);
     if (i < n && s.charCodeAt(i) === 44) i = skipWs(s, i + 1, n);
   }
+  return { ids, cells, rowEnd, names, nameId };
+}
 
-  const names = [...byName.keys()].sort();
-  const col = new Map<string, number>();
-  for (let k = 0; k < names.length; k++) col.set(names[k], k);
+function render(t: Table): string {
+  const { ids, cells, rowEnd, names, nameId } = t;
   const width = names.length;
+  const sorted = names.slice().sort();
+  const remap = new Int32Array(width);
+  for (let k = 0; k < width; k++) remap[nameId.get(sorted[k]) as number] = k;
+  for (let k = 0; k < ids.length; k++) ids[k] = remap[ids[k]];
+
+  const commas: string[] = new Array(width + 1);
+  commas[0] = '';
+  for (let k = 1; k <= width; k++) commas[k] = commas[k - 1] + ',';
 
   const parts: string[] = [];
   for (let k = 0; k < width; k++) {
     if (k !== 0) parts.push(',');
-    parts.push(csvField(names[k]));
+    parts.push(csv(sorted[k]));
   }
   parts.push('\n');
 
-  const cells: (string | null)[] = new Array(width).fill(null);
-  const commas: string[] = new Array(width + 1);
-  commas[0] = '';
-  for (let k = 1; k <= width; k++) commas[k] = commas[k - 1] + ',';
+  const slot: (string | undefined)[] = new Array(width);
   const touched: number[] = [];
-  // A row with no fields is all empty cells: width-1 separators and nothing else.
-  const emptyRow = (width > 0 ? commas[width - 1] : '') + '\n';
-  for (const fields of rows) {
-    for (const f of fields) {
-      const r = col.get(f.name) as number;
-      if (cells[r] === null) touched.push(r);
-      const t = text(f.val);
-      cells[r] = needsQuote(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+  const emptyRow = width > 0 ? commas[width - 1] + '\n' : '\n';
+  let start = 0;
+  for (let r = 0; r < rowEnd.length; r++) {
+    const end = rowEnd[r];
+    let sorted = true;
+    for (let k = start; k < end; k++) {
+      const id = ids[k];
+      if (slot[id] === undefined) {
+        touched.push(id);
+        if (touched.length > 1 && id < touched[touched.length - 2]) sorted = false;
+      }
+      slot[id] = cells[k];
     }
-    touched.sort((a, b) => a - b);
     if (touched.length === 0) {
       parts.push(emptyRow);
-      continue;
+    } else {
+      if (!sorted) touched.sort((a, b) => a - b);
+      let line = commas[touched[0]];
+      let prev = touched[0];
+      for (let q = 0; q < touched.length; q++) {
+        const id = touched[q];
+        if (q !== 0) line += commas[id - prev];
+        line += slot[id];
+        slot[id] = undefined;
+        prev = id;
+      }
+      parts.push(line + commas[width - 1 - prev] + '\n');
+      touched.length = 0;
     }
-    const r0 = touched[0];
-    let line = commas[r0] + cells[r0];
-    cells[r0] = null;
-    let prev = r0;
-    for (let q = 1; q < touched.length; q++) {
-      const r = touched[q];
-      line += commas[r - prev] + cells[r];
-      cells[r] = null;
-      prev = r;
-    }
-    parts.push(line + commas[width - 1 - prev] + '\n');
-    touched.length = 0;
+    start = end;
   }
   return parts.join('');
 }
 
+function processFile(s: string): string {
+  return render(parseTable(s));
+}
+
 function main(): void {
-  const names = readdirSync(inDir);
-  for (const name of names) {
+  const entries = readdirSync(inDir);
+  for (const name of entries) {
     if (!name.endsWith('.in')) continue;
     const s = readFileSync(join(inDir, name), 'utf8');
     writeFileSync(join(outDir, name.slice(0, -3) + '.out'), processFile(s));
