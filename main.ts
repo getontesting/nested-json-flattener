@@ -15,6 +15,12 @@ import { join } from 'node:path';
 // Column names are interned once while parsing, sorted once at the end, and
 // each row is emitted sparsely: only the columns it has are joined, with
 // precomputed comma runs filling the gaps.
+//
+// Interning goes through a path trie: each path node maps a child's own key
+// text to the child node, so a repeated field costs one short-string hash and
+// no name concatenation. The dotted name is built only when a node is first
+// created, and the column id is still resolved by that full name, so identity
+// stays exactly "one column per dotted name".
 
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
@@ -90,40 +96,6 @@ function csv(t: string): string {
   return out + t.slice(seg) + '"';
 }
 
-// The cell text of an array span [a, b): its JSON.stringify text, i.e. the
-// source with whitespace outside strings removed (strings are left as written,
-// which is exactly how JSON.stringify writes them).
-function arrayCell(s: string, a: number, b: number): string {
-  if (b - a === 2) return '[]';
-  let out = '[';
-  let i = a + 1;
-  const stop = b - 1;
-  let seg = i;
-  while (i < stop) {
-    const c = s.charCodeAt(i);
-    if (c === 34) {
-      let j = i + 1;
-      for (;;) {
-        const d = s.charCodeAt(j);
-        if (d === 34) break;
-        if (d === 92) j += 2;
-        else j++;
-      }
-      i = j + 1;
-      continue;
-    }
-    if (c === 32 || c === 10 || c === 13 || c === 9) {
-      if (i > seg) out += s.slice(seg, i);
-      i++;
-      seg = i;
-      continue;
-    }
-    i++;
-  }
-  if (i > seg) out += s.slice(seg, i);
-  return out + ']';
-}
-
 // The length of the number's canonical spelling, when the token is already
 // canonical (digits, an optional - and ., no e, no leading + or 0), so the
 // common number needs no conversion at all; -1 when it must be converted.
@@ -168,6 +140,18 @@ function parseTable(s: string): Table {
   const rowEnd: number[] = [];
   const names: string[] = [];
   const nameId = new Map<string, number>();
+  // path trie: a node's children by key text, its dotted name, its column
+  const nodeKids: (Map<string, number> | undefined)[] = [new Map()];
+  const nodeName: string[] = [''];
+  const nodeCol: number[] = [-1];
+  const intern = (name: string): number => {
+    const hit = nameId.get(name);
+    if (hit !== undefined) return hit;
+    const id = names.length;
+    names.push(name);
+    nameId.set(name, id);
+    return id;
+  };
   // The next backslash at or after a position, cached forward: spans are read
   // in order, so each backslash in the document is located once, not once per
   // string that asks (indexOf from a fresh start would rescan the tail).
@@ -181,22 +165,20 @@ function parseTable(s: string): Table {
     }
     return bsAt;
   };
-  const hasEsc = (a: number, b: number): boolean => nextBs(a) < b;
 
   let i = skipWs(s, 0, n);
   if (i < n && s.charCodeAt(i) === 91) i = skipWs(s, i + 1, n);
   while (i < n && s.charCodeAt(i) !== 93) {
     // i is at the row's '{'
-    // path is the dotted name built so far for the enclosing object
-    const stack: string[] = [];
-    let path = '';
+    const stack: number[] = [];
+    let pathId = 0;
     let depth = 1;
     i = skipWs(s, i + 1, n);
     while (i < n) {
       if (s.charCodeAt(i) === 125) {
         i++;
         if (--depth === 0) break;
-        path = stack.pop() as string;
+        pathId = stack.pop() as number;
         i = skipWs(s, i, n);
         if (i < n && s.charCodeAt(i) === 44) i = skipWs(s, i + 1, n);
         continue;
@@ -258,35 +240,45 @@ function parseTable(s: string): Table {
         i = k + 1;
         cellReady = true;
       }
-      let id = -1;
-      if (path === '') {
-        const hit = nameId.get(key);
-        if (hit !== undefined) id = hit;
+      const pm = nodeKids[pathId] as Map<string, number>;
+      let nid = pm.get(key);
+      if (nid === undefined) {
+        // An empty parent name means no prefix, exactly as the reference
+        // builds it (`p ? p + '.' + k : k`), so {"":{"":1}} names one column "".
+        const pn = nodeName[pathId];
+        const name = pn === '' ? key : pn + '.' + key;
+        nid = nodeName.length;
+        nodeName.push(name);
+        nodeCol.push(-1);
+        nodeKids.push(undefined);
+        pm.set(key, nid);
       }
-      const name = path === '' ? key : path + '.' + key;
       const c = s.charCodeAt(i);
       if (c === 123) {
         // a nested object is flattened away: it names no column itself
-        stack.push(path);
-        path = name;
+        stack.push(pathId);
+        pathId = nid;
+        if (nodeKids[nid] === undefined) nodeKids[nid] = new Map();
         depth++;
         i = skipWs(s, i + 1, n);
         continue;
       }
+      let id = nodeCol[nid];
       if (id < 0) {
-        id = nameId.get(name) ?? -1;
-        if (id < 0) {
-          id = names.length;
-          names.push(name);
-          nameId.set(name, id);
-        }
+        id = intern(nodeName[nid]);
+        nodeCol[nid] = id;
       }
       let cellStr: string;
       if (cellReady) {
         cellStr = csv(cell);
       } else if (c === 91) {
+        // The span is scanned once, here: strings are stepped over whole, and
+        // whitespace outside them is dropped as it goes, so the cell text is
+        // the compact JSON.stringify form without a second walk.
         let d2 = 1;
         let k = i + 1;
+        let out = '[';
+        let seg = k;
         while (k < n) {
           const d = s.charCodeAt(k);
           if (d === 34) {
@@ -301,9 +293,16 @@ function parseTable(s: string): Table {
           }
           if (d === 91) d2++;
           else if (d === 93 && --d2 === 0) { k++; break; }
+          else if (d === 32 || d === 10 || d === 13 || d === 9) {
+            out += s.slice(seg, k);
+            k++;
+            seg = k;
+            continue;
+          }
           k++;
         }
-        cellStr = csv(arrayCell(s, i, k));
+        out += s.slice(seg, k - 1) + ']';
+        cellStr = csv(out);
         i = k;
       } else if (c === 110) {
         // null: names its column, writes an empty cell
