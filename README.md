@@ -19,6 +19,9 @@ over the text without building an object tree:
   backslash is its raw text (JSON escapes are a subset of CSV quoting, so it
   only needs its own quotes doubled), an escaped string is decoded once and
   cached, an array is compacted to its `JSON.stringify` text on first use.
+- An array is scanned once: the same walk that finds its closing bracket
+  drops whitespace outside strings, so the compact cell text is built
+  without a second pass over the span.
 - Column names are interned once, sorted with JavaScript's default order,
   and every row's cells are placed into their column slots.
 
