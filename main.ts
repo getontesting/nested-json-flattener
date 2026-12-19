@@ -85,13 +85,10 @@ function csv(t: string): string {
   let out = '"';
   let seg = 0;
   let i = q;
-  const len = t.length;
-  while (i < len) {
-    if (t.charCodeAt(i) === 34) {
-      out += t.slice(seg, i) + '""';
-      seg = i + 1;
-    }
-    i++;
+  while (i >= 0) {
+    out += t.slice(seg, i) + '""';
+    seg = i + 1;
+    i = t.indexOf('"', seg);
   }
   return out + t.slice(seg) + '"';
 }
@@ -274,20 +271,39 @@ function parseTable(s: string): Table {
       } else if (c === 91) {
         // The span is scanned once, here: strings are stepped over whole, and
         // whitespace outside them is dropped as it goes, so the cell text is
-        // the compact JSON.stringify form without a second walk.
+        // the compact JSON.stringify form without a second walk. Quoting is
+        // folded into the same pass: the cell is quoted when it holds a
+        // comma, LF or CR, and a quote inside it (only ever from a string
+        // element) is doubled as it is stepped over, so the finished span is
+        // never walked again by csv().
         let d2 = 1;
         let k = i + 1;
         let out = '[';
         let seg = k;
+        let quote = false;
         while (k < n) {
           const d = s.charCodeAt(k);
           if (d === 34) {
+            // a string element: its own quotes are doubled in the CSV cell, and
+            // an escaped quote inside is doubled as well
             k++;
+            const qs = k;
             for (;;) {
               const e = s.charCodeAt(k);
               if (e === 34) break;
               if (e === 92) k += 2; else k++;
             }
+            out += s.slice(seg, qs - 1) + '""';
+            seg = qs;
+            let q2 = s.indexOf('"', qs);
+            while (q2 >= 0 && q2 < k) {
+              out += s.slice(seg, q2) + '""';
+              seg = q2 + 1;
+              q2 = s.indexOf('"', seg + 1);
+            }
+            out += s.slice(seg, k) + '""';
+            seg = k + 1;
+            quote = true; // a cell holding a quote is always quoted
             k++;
             continue;
           }
@@ -298,11 +314,15 @@ function parseTable(s: string): Table {
             k++;
             seg = k;
             continue;
-          }
+          } else if (d === 44) quote = true;
           k++;
         }
         out += s.slice(seg, k - 1) + ']';
-        cellStr = csv(out);
+        // A comma or line break can also hide inside a string element, and then
+        // the outer loop never saw it; the no-quote case is the rare short one,
+        // so that check is one bounded search over the finished text.
+        if (!quote && (out.indexOf(',') >= 0 || out.indexOf('\n') >= 0 || out.indexOf('\r') >= 0)) quote = true;
+        cellStr = quote ? '"' + out + '"' : out;
         i = k;
       } else if (c === 110) {
         // null: names its column, writes an empty cell
